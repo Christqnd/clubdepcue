@@ -18,14 +18,87 @@ El sistema une en una sola plataforma todo el ciclo del abonado:
 ## Arquitectura
 
 ```mermaid
-flowchart LR
-    socios["App de socios<br/>Flutter"] --> api
-    puerta["App de puerta<br/>Flutter"] --> api
-    web["Panel administrativo<br/>Angular 21"] --> api
-    api["API REST<br/>Java 21 · Spring Boot 4"] --> db[("PostgreSQL")]
-    api --> fcm["Firebase Cloud Messaging"]
-    api --> pay["PayPhone<br/>(pasarela de pago)"]
-    api --> mail["Correo"]
+flowchart TB
+    socios["📱 App de socios<br/>Flutter"]
+    puerta["📷 App de puerta<br/>Flutter · escáner QR"]
+    web["🖥️ Panel administrativo<br/>Angular 21 · PrimeNG"]
+
+    subgraph api["API REST · Java 21 · Spring Boot 4"]
+        seg["Spring Security · JWT<br/>permisos por módulo y localidad"]
+        subgraph dominio["Dominio"]
+            direction LR
+            abonos["Abonos, membresías<br/>y reservas"]
+            estadio["Estadio<br/>localidad → zona → asiento"]
+            acceso["Control de acceso<br/>QR firmado con HMAC"]
+            pagos["Pagos"]
+            avisos["Notificaciones"]
+        end
+        tareas["Tareas programadas · Quartz<br/>reservas vencidas, cuotas, avisos"]
+        seg --> dominio
+        tareas --> dominio
+    end
+
+    socios -- HTTPS --> seg
+    puerta -- HTTPS --> seg
+    web -- HTTPS --> seg
+    dominio --> db[("PostgreSQL<br/>scripts versionados")]
+    pagos --> payphone["PayPhone"]
+    avisos --> fcm["Firebase Cloud Messaging"]
+    seg -. "recuperar contraseña" .-> mail["Correo SMTP"]
+```
+
+### Validación en puerta
+
+El QR del socio cambia cada minuto: lleva el abono, la franja de tiempo y una firma HMAC-SHA256. La API acepta la franja actual y la anterior o siguiente, y bloquea la fila del abono para que dos puertas no dejen pasar el mismo código a la vez.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as App de socios
+    participant P as App de puerta
+    participant A as API
+    participant D as PostgreSQL
+
+    S->>A: Pide su QR del día
+    A-->>S: "A:abono:franja.firma" (caduca en ≤ 60 s)
+    P->>A: Escanea el código y el partido en curso
+    A->>A: Verifica la firma y la franja (±1 min)
+    alt Firma inválida o código caducado
+        A->>D: Registra el intento rechazado
+        A-->>P: QR inválido / QR expirado
+    else Firma válida
+        A->>D: Comprueba membresía activa, asiento,<br/>temporada, transferencias y localidad del guardia
+        A->>D: SELECT … FOR UPDATE del abono
+        alt Ya entró a este partido
+            A-->>P: Abonado ya ingresado
+        else Primer ingreso
+            A->>D: Registra el ingreso
+            A-->>P: ✅ Acceso permitido: asiento y localidad
+        end
+    end
+```
+
+### Cobro con PayPhone
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as App de socios
+    participant A as API
+    participant PP as PayPhone
+
+    S->>A: Reserva asientos (importe congelado)
+    S->>A: Inicia el pago
+    A-->>S: Referencia única y enlace de pago<br/>(repetir la llamada devuelve la misma referencia)
+    S->>PP: Paga en la caja de PayPhone
+    PP->>A: Vuelve con el id de la transacción
+    A->>PP: Consulta el resultado
+    A->>A: ¿Aprobada, misma referencia,<br/>mismo importe en USD?
+    alt Todo coincide
+        A-->>S: Abono emitido con su QR
+    else No coincide
+        A-->>S: Pago no confirmado
+    end
 ```
 
 | Componente | Tecnología | Función |
